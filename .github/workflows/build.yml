@@ -1,0 +1,286 @@
+name: Build VPB
+on: [push, workflow_dispatch]
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Write source files
+        run: |
+          mkdir -p src
+          cat > CMakeLists.txt <<'VPB_EOF'
+          cmake_minimum_required(VERSION 3.22)
+          project(vpb_scope LANGUAGES CXX)
+          set(CMAKE_CXX_STANDARD 20)
+          set(CMAKE_CXX_STANDARD_REQUIRED ON)
+          set(CMAKE_POSITION_INDEPENDENT_CODE ON)
+
+          # Same dependency set as the official LeviLauncher Android mod template.
+          include(FetchContent)
+          FetchContent_Declare(preloader_android GIT_REPOSITORY https://github.com/LiteLDev/preloader-android.git
+            GIT_TAG 0.2.2 SOURCE_SUBDIR cmake/preloader-sdk)
+          FetchContent_Declare(nlohmann_json GIT_REPOSITORY https://github.com/nlohmann/json.git GIT_TAG v3.11.3)
+          FetchContent_Declare(boost_pfr GIT_REPOSITORY https://github.com/boostorg/pfr.git GIT_TAG boost-1.88.0)
+          FetchContent_Declare(magic_enum GIT_REPOSITORY https://github.com/Neargye/magic_enum.git GIT_TAG v0.9.7)
+          FetchContent_Declare(fmt GIT_REPOSITORY https://github.com/fmtlib/fmt.git GIT_TAG 11.2.0)
+          set(FMT_DOC OFF CACHE BOOL "" FORCE)
+          set(FMT_TEST OFF CACHE BOOL "" FORCE)
+          set(FMT_INSTALL OFF CACHE BOOL "" FORCE)
+          FetchContent_MakeAvailable(preloader_android nlohmann_json boost_pfr magic_enum fmt)
+          add_subdirectory("${preloader_android_SOURCE_DIR}" "${CMAKE_BINARY_DIR}/_preloader_android")
+
+          add_library(vpb_scope SHARED src/main.cpp)
+          target_include_directories(vpb_scope PRIVATE "${preloader_android_SOURCE_DIR}/include")
+          target_compile_options(vpb_scope PRIVATE -fvisibility=hidden -fvisibility-inlines-hidden)
+          target_link_options(vpb_scope PRIVATE "-Wl,-z,max-page-size=16384")
+          target_link_libraries(vpb_scope PRIVATE preloader log EGL GLESv3 dl
+            nlohmann_json::nlohmann_json Boost::pfr magic_enum::magic_enum fmt::fmt)
+
+          configure_file(manifest.json.in manifest.json @ONLY)
+          set(PKG "${CMAKE_BINARY_DIR}/package")
+          add_custom_target(levi_package
+            COMMAND "${CMAKE_COMMAND}" -E rm -rf "${PKG}"
+            COMMAND "${CMAKE_COMMAND}" -E make_directory "${PKG}/vpb_scope"
+            COMMAND "${CMAKE_COMMAND}" -E copy "$<TARGET_FILE:vpb_scope>" "${PKG}/vpb_scope/libvpb_scope.so"
+            COMMAND "${CMAKE_COMMAND}" -E copy "${CMAKE_BINARY_DIR}/manifest.json" "${PKG}/vpb_scope/manifest.json"
+            COMMAND "${CMAKE_COMMAND}" -E chdir "${PKG}" "${CMAKE_COMMAND}" -E tar cf
+                    "${CMAKE_BINARY_DIR}/vpb_scope.levipack" --format=zip vpb_scope
+            DEPENDS vpb_scope VERBATIM)
+          VPB_EOF
+          cat > manifest.json.in <<'VPB_EOF'
+          {
+            "type": "preload-native",
+            "name": "VPB Scope",
+            "author": "vpb-port",
+            "version": "1.0.0",
+            "entry": "libvpb_scope.so",
+            "minecraft_versions": []
+          }
+          VPB_EOF
+          cat > src/main.cpp <<'VPB_EOF'
+          // Screen-space picture-in-picture scope. Hooks only eglSwapBuffers, so no game offsets.
+          #include <pl/Mod.hpp>
+          #include <pl/memory/Hook.hpp>
+
+          #include <EGL/egl.h>
+          #include <GLES3/gl3.h>
+          #include <dlfcn.h>
+
+          #include <cstdint>
+          #include <cstdlib>
+
+          namespace {
+
+          const char *kVert = R"(#version 300 es
+          uniform vec4 uRect;
+          out vec2 vP;
+          void main() {
+            vP = vec2(float((gl_VertexID & 1) * 2 - 1), float((gl_VertexID >> 1) * 2 - 1));
+            gl_Position = vec4(uRect.xy + vP * uRect.zw, 0.0, 1.0);
+          })";
+
+          const char *kFrag = R"(#version 300 es
+          precision mediump float;
+          uniform sampler2D uTex;
+          uniform float uPx;
+          in vec2 vP;
+          out vec4 o;
+          void main() {
+            float r = length(vP);
+            if (r > 1.0) discard;
+            vec2 uv = vP * 0.5 + 0.5, ca = vP * r * r * 0.006;
+            vec3 c = vec3(texture(uTex, uv + ca).r, texture(uTex, uv).g, texture(uTex, uv - ca).b);
+            c *= 1.0 - smoothstep(0.75, 0.97, r);
+            vec2 q = abs(vP);
+            float along = max(q.x, q.y), off = min(q.x, q.y);
+            float line = step(off, uPx);
+            float dot_ = step(length(vec2(fract(along * 8.0 + 0.5) - 0.5, off * 8.0)), 0.1)
+                       * step(0.06, along) * step(along, 0.7);
+            c = mix(c, vec3(0.02), max(line, dot_));
+            if (r < uPx * 3.0) c = vec3(1.0, 0.1, 0.05);
+            o = vec4(c, 1.0);
+          })";
+
+          constexpr int kBox = 160; // top-left area searched for the HUD marker
+
+          GLuint gProg, gVao, gTex, gPbo;
+          GLint gRect, gPx;
+          int gZoom, gFrame;
+          bool gPending;
+          EGLContext gCtx = EGL_NO_CONTEXT;
+          EGLBoolean (*gSwap)(EGLDisplay, EGLSurface);
+
+          constexpr GLenum kCaps[] = {GL_BLEND, GL_DEPTH_TEST, GL_CULL_FACE,
+                                      GL_SCISSOR_TEST, GL_STENCIL_TEST, GL_RASTERIZER_DISCARD};
+
+          // Saves every piece of GL state we touch and puts it back.
+          struct GlState {
+            GLint prog{}, vao{}, unit{}, tex{}, smp{}, rfb{}, dfb{}, pack{}, row{}, vp[4]{};
+            GLboolean mask[4]{}, on[6]{};
+            GlState() {
+              glGetIntegerv(GL_CURRENT_PROGRAM, &prog);
+              glGetIntegerv(GL_VERTEX_ARRAY_BINDING, &vao);
+              glGetIntegerv(GL_ACTIVE_TEXTURE, &unit);
+              glActiveTexture(GL_TEXTURE0);
+              glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+              glGetIntegerv(GL_SAMPLER_BINDING, &smp);
+              glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &rfb);
+              glGetIntegerv(GL_DRAW_FRAMEBUFFER_BINDING, &dfb);
+              glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pack);
+              glGetIntegerv(GL_PACK_ROW_LENGTH, &row);
+              glGetIntegerv(GL_VIEWPORT, vp);
+              glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+              for (int i = 0; i < 6; ++i) { on[i] = glIsEnabled(kCaps[i]); glDisable(kCaps[i]); }
+              glBindSampler(0, 0);
+              glBindFramebuffer(GL_FRAMEBUFFER, 0);
+              glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+              glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
+            }
+            ~GlState() {
+              for (int i = 0; i < 6; ++i) if (on[i]) glEnable(kCaps[i]);
+              glColorMask(mask[0], mask[1], mask[2], mask[3]);
+              glViewport(vp[0], vp[1], vp[2], vp[3]);
+              glPixelStorei(GL_PACK_ROW_LENGTH, row);
+              glBindBuffer(GL_PIXEL_PACK_BUFFER, pack);
+              glBindFramebuffer(GL_READ_FRAMEBUFFER, rfb);
+              glBindFramebuffer(GL_DRAW_FRAMEBUFFER, dfb);
+              glBindSampler(0, smp);
+              glBindTexture(GL_TEXTURE_2D, tex);
+              glActiveTexture(unit);
+              glBindVertexArray(vao);
+              glUseProgram(prog);
+            }
+          };
+
+          GLuint compile(GLenum type, const char *src) {
+            GLuint s = glCreateShader(type);
+            glShaderSource(s, 1, &src, nullptr);
+            glCompileShader(s);
+            return s;
+          }
+
+          bool init() {
+            GLuint v = compile(GL_VERTEX_SHADER, kVert), f = compile(GL_FRAGMENT_SHADER, kFrag);
+            GLuint p = glCreateProgram();
+            glAttachShader(p, v);
+            glAttachShader(p, f);
+            glLinkProgram(p);
+            glDeleteShader(v);
+            glDeleteShader(f);
+            GLint ok = 0;
+            glGetProgramiv(p, GL_LINK_STATUS, &ok);
+            if (!ok) { glDeleteProgram(p); return false; }
+            gProg = p;
+            gRect = glGetUniformLocation(p, "uRect");
+            gPx = glGetUniformLocation(p, "uPx");
+            glGenVertexArrays(1, &gVao);
+            glGenTextures(1, &gTex);
+            glBindTexture(GL_TEXTURE_2D, gTex);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+            glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+            glGenBuffers(1, &gPbo);
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, gPbo);
+            glBufferData(GL_PIXEL_PACK_BUFFER, kBox * kBox * 4, nullptr, GL_STREAM_READ);
+            return true;
+          }
+
+          // The resource pack draws a magenta square whose green level encodes the zoom.
+          void pollMarker(int height) {
+            glBindBuffer(GL_PIXEL_PACK_BUFFER, gPbo);
+            const int phase = gFrame++ % 6;
+            if (phase == 0) {
+              glReadPixels(0, height - kBox, kBox, kBox, GL_RGBA, GL_UNSIGNED_BYTE, nullptr);
+              gPending = true;
+            } else if (phase == 3 && gPending) {
+              gPending = false;
+              auto *px = static_cast<const std::uint8_t *>(
+                  glMapBufferRange(GL_PIXEL_PACK_BUFFER, 0, kBox * kBox * 4, GL_MAP_READ_BIT));
+              if (!px) return;
+              int hits[4] = {};
+              for (int i = 0; i < kBox * kBox; ++i, px += 4) {
+                if (px[0] < 220 || px[2] < 220) continue;
+                for (int k = 0; k < 4; ++k)
+                  if (std::abs(px[1] - k * 64) < 20) ++hits[k];
+              }
+              constexpr int zooms[] = {2, 4, 8, 12};
+              gZoom = 0;
+              for (int k = 0; k < 4; ++k)
+                if (hits[k] >= 6) gZoom = zooms[k];
+              glUnmapBuffer(GL_PIXEL_PACK_BUFFER);
+            }
+          }
+
+          void overlay(int w, int h) {
+            if (eglGetCurrentContext() != gCtx) { // context was recreated: rebuild objects
+              gCtx = eglGetCurrentContext();
+              gProg = 0;
+              gZoom = 0;
+              gPending = false;
+            }
+            GlState state;
+            if (!gProg && !init()) return;
+            pollMarker(h);
+            if (!gZoom) return;
+            const int d = h * 72 / 100, src = d / gZoom;
+            glBindTexture(GL_TEXTURE_2D, gTex);
+            glCopyTexImage2D(GL_TEXTURE_2D, 0, GL_RGB, (w - src) / 2, (h - src) / 2, src, src, 0);
+            glViewport(0, 0, w, h);
+            glUseProgram(gProg);
+            glBindVertexArray(gVao);
+            glUniform4f(gRect, 0.0f, 0.0f, static_cast<float>(d) / w, static_cast<float>(d) / h);
+            glUniform1f(gPx, 2.0f / d);
+            glDrawArrays(GL_TRIANGLE_STRIP, 0, 4);
+          }
+
+          EGLBoolean swapHook(EGLDisplay display, EGLSurface surface) {
+            EGLint w = 0, h = 0;
+            eglQuerySurface(display, surface, EGL_WIDTH, &w);
+            eglQuerySurface(display, surface, EGL_HEIGHT, &h);
+            if (w > h && h > kBox) overlay(w, h);
+            return gSwap(display, surface);
+          }
+
+          } // namespace
+
+          class VpbScope {
+          public:
+            static VpbScope &instance() { static VpbScope mod; return mod; }
+            VpbScope() : mSelf(*ll::mod::NativeMod::current()) {}
+            ll::mod::NativeMod &getSelf() const { return mSelf; }
+            bool load() { return true; }
+            bool enable() {
+              void *egl = dlopen("libEGL.so", RTLD_NOW);
+              void *target = egl ? dlsym(egl, "eglSwapBuffers") : nullptr;
+              if (!target) return false;
+              mHook = pl::memory::HookHandle(target, reinterpret_cast<void *>(&swapHook),
+                                             reinterpret_cast<void **>(&gSwap));
+              return mHook.installed();
+            }
+            bool disable() { mHook.reset(); return true; }
+            bool unload() { return true; }
+
+          private:
+            ll::mod::NativeMod &mSelf;
+            pl::memory::HookHandle mHook;
+          };
+
+          PL_REGISTER_MOD(VpbScope, VpbScope::instance())
+          VPB_EOF
+
+      - name: Install NDK and Ninja
+        run: |
+          sudo apt-get update && sudo apt-get install -y ninja-build
+          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358"
+      - name: Build levipack
+        run: |
+          cmake -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_HOME/ndk/28.2.13676358/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a -DANDROID_PLATFORM=android-28 -DANDROID_STL=c++_shared \
+            -DCMAKE_POLICY_VERSION_MINIMUM=3.5
+          cmake --build build --target levi_package
+      - uses: actions/upload-artifact@v4
+        with:
+          name: VPB-levipack
+          path: build/vpb_scope.levipack
+          if-no-files-found: error
